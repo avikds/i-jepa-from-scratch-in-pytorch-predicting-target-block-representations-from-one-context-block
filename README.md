@@ -31,6 +31,7 @@ python scaffold.py
 - [x] **11.** train_ijepa
 - [x] **12.** linear_probe
 - [x] **13.** feature_spread
+- [x] **14.** baseline_masks
 
 ---
 

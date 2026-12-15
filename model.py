@@ -1970,3 +1970,182 @@ def feature_spread(feats):
     # Return ordinary Python floats.
     return float(std.item()), float(effective_rank.item())
 
+# Step 14 - baseline_masks
+def baseline_masks(kind, batch_size, grid=8, generator=None, ratio=0.6):
+    """
+    Generate alternative context and target masks for I-JEPA.
+
+    Supported strategies:
+
+        1. rasterized:
+           One quadrant is context; the other three are targets.
+
+        2. block:
+           One square target block is sampled, and all remaining
+           patches form the context.
+
+        3. random:
+           Randomly selected patches form one target set, and all
+           remaining patches form the context.
+
+    Args:
+        kind (str): "rasterized", "block", or "random".
+        batch_size (int): Number of images in the batch.
+        grid (int): Number of patches along each grid dimension.
+        generator (torch.Generator, optional): Random number generator.
+        ratio (float): Target fraction for block or random masking.
+
+    Returns:
+        tuple:
+            context: Long tensor of shape (B, K), with increasing indices.
+            targets: Long tensor of shape (B, M, T).
+
+    Raises:
+        ValueError: If the masking strategy is unsupported.
+    """
+
+    if kind not in ("rasterized", "block", "random"):
+        raise ValueError(
+            "kind must be 'rasterized', 'block', or 'random'."
+        )
+
+    if batch_size <= 0 or grid <= 0:
+        raise ValueError("batch_size and grid must be positive.")
+
+    N = grid * grid
+
+    # ---------------------------------------------------------
+    # 1. Rasterized masking
+    # ---------------------------------------------------------
+    if kind == "rasterized":
+
+        if grid % 2 != 0:
+            raise ValueError(
+                "grid must be even for rasterized masking."
+            )
+
+        half = grid // 2
+
+        # Generate four quadrants in top-left, top-right,
+        # bottom-left, bottom-right order.
+        quadrants = torch.stack([
+            block_indices(0, 0, half, half, grid),
+            block_indices(0, half, half, half, grid),
+            block_indices(half, 0, half, half, grid),
+            block_indices(half, half, half, half, grid)
+        ])
+
+        # Randomly select one context quadrant per image.
+        q = torch.randint(
+            0,
+            4,
+            (batch_size,),
+            generator=generator
+        )
+
+        context = quadrants[q]
+
+        # Select the remaining three quadrants as targets,
+        # preserving their original quadrant ordering.
+        all_quadrant_ids = torch.arange(4).expand(
+            batch_size, -1
+        )
+
+        target_quadrant_ids = all_quadrant_ids[
+            all_quadrant_ids != q.unsqueeze(1)
+        ].reshape(batch_size, 3)
+
+        targets = quadrants[target_quadrant_ids]
+
+        return context, targets
+
+    # ---------------------------------------------------------
+    # 2. One large block masking
+    # ---------------------------------------------------------
+    elif kind == "block":
+
+        # Calculate the square target block dimensions.
+        h, w = block_shape(ratio, 1.0, grid)
+
+        # Randomly sample valid top-left positions.
+        top = torch.randint(
+            0,
+            grid - h + 1,
+            (batch_size,),
+            generator=generator
+        )
+
+        left = torch.randint(
+            0,
+            grid - w + 1,
+            (batch_size,),
+            generator=generator
+        )
+
+        # Generate target patch indices.
+        target_block = block_indices(
+            top, left, h, w, grid
+        )
+
+        targets = target_block.unsqueeze(1)
+
+        # Mark the target patches.
+        target_mask = torch.zeros(
+            batch_size, N, dtype=torch.bool
+        )
+
+        target_mask.scatter_(
+            1, target_block, True
+        )
+
+        # All remaining patches form the context.
+        all_indices = torch.arange(N).expand(
+            batch_size, -1
+        )
+
+        context = all_indices[
+            ~target_mask
+        ].reshape(batch_size, N - h * w)
+
+        return context, targets
+
+    # ---------------------------------------------------------
+    # 3. Random patch masking
+    # ---------------------------------------------------------
+    else:
+
+        # Calculate the number of target patches.
+        # Round to the nearest integer, with halves rounded up.
+        T = math.floor(ratio * N + 0.5)
+
+        # Generate a random permutation of patch indices
+        # independently for every image.
+        order = torch.rand(
+            batch_size,
+            N,
+            generator=generator
+        ).argsort(dim=1)
+
+        # Select the first T indices as the target patches.
+        target_indices = order[:, :T]
+
+        # Select all remaining indices as context patches.
+        context = torch.sort(
+            order[:, T:],
+            dim=1
+        ).values
+
+        # IMPORTANT:
+        # Sort target indices into increasing order.
+        # This satisfies the Deep-ML requirement that the
+        # target patch indices are also listed in increasing order.
+        target_indices = torch.sort(
+            target_indices,
+            dim=1
+        ).values
+
+        # Add the target-block dimension.
+        targets = target_indices.unsqueeze(1)
+
+        return context, targets
+
