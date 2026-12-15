@@ -1296,3 +1296,101 @@ def ijepa_loss(pred, target):
 
     return loss
 
+# Step 10 - ema_update
+import copy
+
+
+def init_target_encoder(encoder):
+    """
+    Create an independent target encoder initialized with the
+    same parameters as the context encoder.
+
+    Every target encoder parameter has requires_grad=False.
+    The target encoder is updated using EMA rather than
+    gradient-based optimization.
+
+    Args:
+        encoder (nn.Module): Context (online) encoder.
+
+    Returns:
+        nn.Module: An independent copy of the encoder with
+                   gradients disabled.
+    """
+
+    # Create a completely independent copy of the context encoder.
+    target = copy.deepcopy(encoder)
+
+    # Disable gradient computation for every target parameter.
+    for parameter in target.parameters():
+        parameter.requires_grad_(False)
+
+    return target
+
+
+def momentum_at(step, total_steps, base=0.996, final=1.0):
+    """
+    Calculate the EMA momentum for a given training step.
+
+    The momentum increases linearly from `base` to `final`
+    throughout training.
+
+    Args:
+        step (int): Current training step, counted from zero.
+        total_steps (int): Total number of training steps.
+        base (float): Initial EMA momentum.
+        final (float): Final EMA momentum.
+
+    Returns:
+        float: EMA momentum for the current training step.
+
+    Formula:
+        m(step) = base + (final - base) * step / total_steps
+    """
+
+    if total_steps <= 0:
+        raise ValueError("total_steps must be a positive integer.")
+
+    # Linearly interpolate between the initial and final momentum.
+    momentum = base + (final - base) * (step / total_steps)
+
+    return float(momentum)
+
+
+def ema_update(target, online, momentum):
+    """
+    Update the target encoder using the exponential moving average
+    of the online (context) encoder parameters.
+
+    The update is performed in-place without tracking gradients.
+
+    Args:
+        target (nn.Module): Target encoder to update.
+        online (nn.Module): Online/context encoder.
+        momentum (float): EMA momentum value.
+
+    Update rule:
+        target_param = momentum * target_param
+                       + (1 - momentum) * online_param
+
+    Returns:
+        None
+
+    The online encoder remains unchanged.
+    """
+
+    # Update target parameters without tracking gradients.
+    with torch.no_grad():
+
+        # Corresponding parameters of both encoders are updated
+        # using the same ordering.
+        for target_param, online_param in zip(
+            target.parameters(),
+            online.parameters()
+        ):
+
+            # Apply the exponential moving average update in-place.
+            target_param.mul_(momentum).add_(
+                online_param,
+                alpha=1.0 - momentum
+            )
+

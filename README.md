@@ -27,6 +27,7 @@ python scaffold.py
 - [x] **7.** Predictor
 - [x] **8.** target_blocks
 - [x] **9.** ijepa_loss
+- [x] **10.** ema_update
 
 ---
 
