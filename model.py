@@ -1158,3 +1158,88 @@ class Predictor(nn.Module):
 
         return predictions
 
+# Step 8 - target_blocks
+def target_blocks(target_encoder, images, targets):
+    """
+    Extract target-patch representations from the target encoder.
+
+    The target encoder processes the entire image first.
+    Target representations are then selected using the provided
+    target patch indices.
+
+    No gradients are tracked during this operation.
+
+    Args:
+        target_encoder (nn.Module):
+            Target Vision Transformer encoder.
+
+        images (torch.Tensor):
+            Input images of shape (B, C, H, W).
+
+        targets (torch.Tensor):
+            Target patch indices of shape (B, M, T), where:
+                B = batch size
+                M = number of target blocks
+                T = number of patches per target block
+
+    Returns:
+        torch.Tensor:
+            Target representations of shape (B, M, T, d),
+            where d is the target encoder embedding dimension.
+            The returned tensor has requires_grad=False.
+    """
+
+    # Disable gradient tracking for the target encoder.
+    # The target encoder is updated through EMA, not backpropagation.
+    with torch.no_grad():
+
+        # Run the target encoder on the entire image.
+        # Shape: (B, N, d)
+        target_tokens = target_encoder(images)
+
+        # Extract representations corresponding to the target patches.
+        # Shape: (B, M, T, d)
+        selected_targets = take_patches(
+            target_tokens,
+            targets
+        )
+
+    return selected_targets
+
+
+def pixel_targets(images, targets, patch=4):
+    """
+    Extract raw pixel values corresponding to target patches.
+
+    Images are first divided into flattened patches.
+    The patches specified by targets are then selected.
+
+    Args:
+        images (torch.Tensor):
+            Input images of shape (B, C, H, W).
+
+        targets (torch.Tensor):
+            Target patch indices of shape (B, M, T).
+
+        patch (int):
+            Patch size used to divide the images.
+
+    Returns:
+        torch.Tensor:
+            Raw pixel targets of shape
+            (B, M, T, C * patch * patch).
+    """
+
+    # Convert each image into a sequence of flattened patches.
+    # Shape: (B, N, C * patch * patch)
+    patches = patchify(images, patch)
+
+    # Select the patches corresponding to the target indices.
+    # Shape: (B, M, T, C * patch * patch)
+    selected_pixels = take_patches(
+        patches,
+        targets
+    )
+
+    return selected_pixels
+

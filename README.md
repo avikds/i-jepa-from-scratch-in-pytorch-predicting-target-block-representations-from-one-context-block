@@ -25,6 +25,7 @@ python scaffold.py
 - [x] **5.** block_indices
 - [x] **6.** multiblock_masks
 - [x] **7.** Predictor
+- [x] **8.** target_blocks
 
 ---
 
