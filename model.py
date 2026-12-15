@@ -1243,3 +1243,56 @@ def pixel_targets(images, targets, patch=4):
 
     return selected_pixels
 
+# Step 9 - ijepa_loss
+def ijepa_loss(pred, target):
+    """
+    Compute the I-JEPA loss between predicted and target representations.
+
+    Args:
+        pred (torch.Tensor): Predicted representations of shape
+                             (B, M, T, d).
+
+        target (torch.Tensor): Target representations of shape
+                               (B, M, T, d).
+
+    Returns:
+        torch.Tensor: Scalar loss averaged over the batch.
+
+    For each image, the loss is:
+
+        L_b = (1 / M) * sum_i sum_j ||pred[b, i, j]
+                                           - target[b, i, j]||^2
+
+    The final loss is the mean of L_b over all images.
+
+    Squared L2 distances are summed over both the embedding
+    dimensions and the patches within each target block.
+    """
+
+    # Ensure that predictions and targets have identical shapes.
+    if pred.shape != target.shape:
+        raise ValueError(
+            "pred and target must have the same shape."
+        )
+
+    # Calculate the element-wise squared difference.
+    # Shape: (B, M, T, d)
+    squared_diff = (pred - target) ** 2
+
+    # Sum squared differences across the embedding dimension.
+    # Shape: (B, M, T)
+    patch_loss = squared_diff.sum(dim=-1)
+
+    # Sum the patch losses within each target block.
+    # Shape: (B, M)
+    block_loss = patch_loss.sum(dim=-1)
+
+    # Average across all target blocks for each image.
+    # Shape: (B,)
+    image_loss = block_loss.mean(dim=1)
+
+    # Average across the batch to obtain a scalar loss.
+    loss = image_loss.mean()
+
+    return loss
+

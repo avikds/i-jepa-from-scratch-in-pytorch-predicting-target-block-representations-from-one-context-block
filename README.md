@@ -26,6 +26,7 @@ python scaffold.py
 - [x] **6.** multiblock_masks
 - [x] **7.** Predictor
 - [x] **8.** target_blocks
+- [x] **9.** ijepa_loss
 
 ---
 
