@@ -114,3 +114,129 @@ class PatchEmbed(nn.Module):
 
         return embeddings
 
+# Step 2 - pos_embed_2d
+def pos_embed_1d(positions, dim):
+    """
+    Generate fixed sinusoidal positional embeddings for 1D positions.
+
+    Args:
+        positions (torch.Tensor): 1D tensor containing n positions.
+        dim (int): Embedding dimension. Must be a positive even integer.
+
+    Returns:
+        torch.Tensor: Positional embeddings of shape (n, dim).
+
+    Each embedding is structured as:
+        [sin(p*w_0), ..., sin(p*w_{K-1}),
+         cos(p*w_0), ..., cos(p*w_{K-1})]
+
+    where:
+        K = dim // 2
+        w_k = 1 / 10000 ** (k / K)
+    """
+
+    if not isinstance(dim, int) or isinstance(dim, bool) or dim <= 0 or dim % 2 != 0:
+        raise ValueError("dim must be a positive even integer.")
+
+    if positions.ndim != 1:
+        raise ValueError("positions must be a 1D tensor.")
+
+    # Number of frequency components.
+    K = dim // 2
+
+    # Convert positions to floating-point values.
+    positions = positions.to(dtype=torch.float32)
+
+    # Generate frequency indices.
+    k = torch.arange(
+        K,
+        device=positions.device,
+        dtype=torch.float32
+    )
+
+    # Calculate frequencies:
+    # w_k = 1 / 10000 ** (k / K)
+    frequencies = 1.0 / (10000.0 ** (k / K))
+
+    # Calculate the position-frequency products.
+    # Shape: (n, K)
+    angles = positions.unsqueeze(1) * frequencies.unsqueeze(0)
+
+    # Calculate sine and cosine embeddings.
+    sin_embeddings = torch.sin(angles)
+    cos_embeddings = torch.cos(angles)
+
+    # Concatenate sine and cosine embeddings.
+    # Shape: (n, dim)
+    embeddings = torch.cat(
+        [sin_embeddings, cos_embeddings],
+        dim=1
+    )
+
+    return embeddings
+
+
+def pos_embed_2d(grid, dim):
+    """
+    Generate fixed 2D sinusoidal positional embeddings for a square grid.
+
+    Args:
+        grid (int): Number of patches along each grid dimension.
+        dim (int): Total embedding dimension. Must be a positive
+                   multiple of 4.
+
+    Returns:
+        torch.Tensor: Positional embeddings of shape
+                      (grid * grid, dim).
+
+    For patch k = r * grid + c:
+        - The first dim // 2 features encode the row position.
+        - The last dim // 2 features encode the column position.
+
+    Both row and column embeddings are generated using pos_embed_1d.
+    Patches are ordered row by row.
+    """
+
+    if not isinstance(grid, int) or isinstance(grid, bool) or grid <= 0:
+        raise ValueError("grid must be a positive integer.")
+
+    if not isinstance(dim, int) or isinstance(dim, bool) or dim <= 0 or dim % 4 != 0:
+        raise ValueError("dim must be a positive multiple of 4.")
+
+    # Generate coordinates for the grid.
+    coordinates = torch.arange(grid, dtype=torch.float32)
+
+    # Generate row positions:
+    # Each row coordinate is repeated grid times.
+    # Example for grid=2: [0, 0, 1, 1]
+    row_positions = coordinates.repeat_interleave(grid)
+
+    # Generate column positions:
+    # The column coordinates repeat for every row.
+    # Example for grid=2: [0, 1, 0, 1]
+    col_positions = coordinates.repeat(grid)
+
+    # Half of the embedding dimension is assigned to each axis.
+    axis_dim = dim // 2
+
+    # Generate positional embeddings for row coordinates.
+    row_embeddings = pos_embed_1d(
+        row_positions,
+        axis_dim
+    )
+
+    # Generate positional embeddings for column coordinates.
+    col_embeddings = pos_embed_1d(
+        col_positions,
+        axis_dim
+    )
+
+    # Concatenate row and column embeddings.
+    # Shape: (grid * grid, dim)
+    embeddings = torch.cat(
+        [row_embeddings, col_embeddings],
+        dim=1
+    )
+
+    return embeddings
+

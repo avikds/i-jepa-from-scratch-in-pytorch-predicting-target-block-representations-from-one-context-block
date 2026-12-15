@@ -19,6 +19,7 @@ python scaffold.py
 ## Steps
 
 - [x] **1.** PatchEmbed
+- [x] **2.** pos_embed_2d
 
 ---
 
