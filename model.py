@@ -240,3 +240,139 @@ def pos_embed_2d(grid, dim):
 
     return embeddings
 
+# Step 3 - Block
+import math
+import torch.nn.functional as F
+
+
+class Block(nn.Module):
+    """
+    Pre-normalization Transformer block with multi-head self-attention
+    and a two-layer MLP.
+
+    Input:
+        x: Tensor of shape (B, T, dim)
+
+    Output:
+        Tensor of shape (B, T, dim)
+
+    The block follows the equations:
+
+        u = x + attend(norm1(x))
+
+        out = u + fc2(gelu(fc1(norm2(u))))
+    """
+
+    def __init__(self, dim, n_heads, mlp_ratio=2.0):
+        super().__init__()
+
+        # Ensure that the embedding dimension can be divided
+        # equally among all attention heads.
+        if n_heads <= 0 or dim % n_heads != 0:
+            raise ValueError("dim must be divisible by a positive n_heads.")
+
+        # Store the number of attention heads.
+        self.n_heads = n_heads
+
+        # Layer normalization before multi-head self-attention.
+        self.norm1 = nn.LayerNorm(dim)
+
+        # A single linear projection generates queries, keys,
+        # and values simultaneously.
+        self.qkv = nn.Linear(dim, 3 * dim)
+
+        # Linear projection applied after concatenating attention heads.
+        self.proj = nn.Linear(dim, dim)
+
+        # Layer normalization before the MLP.
+        self.norm2 = nn.LayerNorm(dim)
+
+        # Hidden dimension of the MLP.
+        hidden_dim = int(dim * mlp_ratio)
+
+        # First fully connected layer.
+        self.fc1 = nn.Linear(dim, hidden_dim)
+
+        # Second fully connected layer.
+        self.fc2 = nn.Linear(hidden_dim, dim)
+
+    def attend(self, x):
+        """
+        Perform multi-head self-attention without an attention mask.
+
+        Args:
+            x (torch.Tensor): Input tensor of shape (B, T, dim).
+
+        Returns:
+            torch.Tensor: Attention output of shape (B, T, dim).
+        """
+
+        B, T, dim = x.shape
+
+        # Calculate the feature dimension of each attention head.
+        head_dim = dim // self.n_heads
+
+        # Generate query, key, and value projections.
+        # Shape: (B, T, 3 * dim)
+        qkv = self.qkv(x)
+
+        # Split the projected features into three components
+        # and separate them into individual attention heads.
+        # Shape: (B, T, 3, n_heads, head_dim)
+        qkv = qkv.reshape(
+            B,
+            T,
+            3,
+            self.n_heads,
+            head_dim
+        )
+
+        # Reorder dimensions to separate Q, K, and V.
+        # Each tensor has shape: (B, n_heads, T, head_dim)
+        q, k, v = qkv.permute(2, 0, 3, 1, 4).unbind(0)
+
+        # Calculate scaled dot-product attention scores.
+        # Shape: (B, n_heads, T, T)
+        attention = (q @ k.transpose(-2, -1)) / math.sqrt(head_dim)
+
+        # Normalize attention scores across all key positions.
+        attention = F.softmax(attention, dim=-1)
+
+        # Apply attention weights to the value vectors.
+        # Shape: (B, n_heads, T, head_dim)
+        out = attention @ v
+
+        # Concatenate all attention heads.
+        # Shape: (B, T, dim)
+        out = out.transpose(1, 2).reshape(B, T, dim)
+
+        # Apply the final linear projection.
+        out = self.proj(out)
+
+        return out
+
+    def forward(self, x):
+        """
+        Apply pre-norm multi-head self-attention and the MLP,
+        with residual connections after both sublayers.
+
+        Args:
+            x (torch.Tensor): Input tensor of shape (B, T, dim).
+
+        Returns:
+            torch.Tensor: Output tensor of shape (B, T, dim).
+        """
+
+        # First sublayer: Pre-norm self-attention with residual connection.
+        u = x + self.attend(self.norm1(x))
+
+        # Second sublayer: Pre-norm MLP with GELU activation
+        # and residual connection.
+        out = u + self.fc2(
+            F.gelu(
+                self.fc1(self.norm2(u))
+            )
+        )
+
+        return out
+
