@@ -22,6 +22,7 @@ python scaffold.py
 - [x] **2.** pos_embed_2d
 - [x] **3.** Block
 - [x] **4.** Encoder
+- [x] **5.** block_indices
 
 ---
 

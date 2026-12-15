@@ -530,3 +530,128 @@ class Encoder(nn.Module):
 
         return x
 
+# Step 5 - block_indices
+def block_shape(scale, aspect, grid):
+    """
+    Calculate the height and width of a rectangular block in patches.
+
+    Args:
+        scale (float): Fraction of the image area covered by the block.
+        aspect (float): Aspect ratio defined as height / width.
+        grid (int): Number of patches along each side of the square grid.
+
+    Returns:
+        tuple: (h, w), the height and width of the block in patches.
+
+    The block area is:
+        A = scale * grid ** 2
+
+    The ideal dimensions are:
+        h = sqrt(A * aspect)
+        w = sqrt(A / aspect)
+
+    Each dimension is rounded to the nearest integer, with halves
+    rounded up, and clamped to the range [1, grid].
+    """
+
+    if grid <= 0:
+        raise ValueError("grid must be a positive integer.")
+
+    if scale <= 0 or aspect <= 0:
+        raise ValueError("scale and aspect must be positive.")
+
+    # Calculate the desired block area in number of patches.
+    area = scale * (grid ** 2)
+
+    # Calculate the ideal height and width.
+    ideal_h = math.sqrt(area * aspect)
+    ideal_w = math.sqrt(area / aspect)
+
+    # Round to the nearest integer, with halves rounded up.
+    h = math.floor(ideal_h + 0.5)
+    w = math.floor(ideal_w + 0.5)
+
+    # Ensure that both dimensions remain within the grid.
+    h = max(1, min(grid, h))
+    w = max(1, min(grid, w))
+
+    return h, w
+
+
+def block_indices(top, left, h, w, grid):
+    """
+    Generate flattened patch indices for a rectangular block.
+
+    Args:
+        top (int or torch.Tensor): Top row of the block.
+        left (int or torch.Tensor): Left column of the block.
+        h (int): Height of the block in patches.
+        w (int): Width of the block in patches.
+        grid (int): Number of patches along each grid dimension.
+
+        top and left must have the same shape when supplied as tensors.
+
+    Returns:
+        torch.Tensor: Long tensor of shape S + (h * w,),
+                      where S is the shape of top and left.
+
+    Patch indices are calculated using:
+        index = row * grid + column
+
+    Indices are listed row by row in increasing order.
+    The function supports multiple blocks simultaneously through
+    tensor-valued top and left coordinates.
+    """
+
+    if h <= 0 or w <= 0 or grid <= 0:
+        raise ValueError("h, w, and grid must be positive integers.")
+
+    # Determine the device from the tensor inputs, if available.
+    if isinstance(top, torch.Tensor) and isinstance(left, torch.Tensor):
+        if top.device != left.device:
+            raise ValueError("top and left must be on the same device.")
+
+    if isinstance(top, torch.Tensor):
+        device = top.device
+    elif isinstance(left, torch.Tensor):
+        device = left.device
+    else:
+        device = None
+
+    # Convert the top-left coordinates into long tensors.
+    top = torch.as_tensor(top, dtype=torch.long, device=device)
+    left = torch.as_tensor(left, dtype=torch.long, device=device)
+
+    # Both coordinate tensors must have identical shapes.
+    if top.shape != left.shape:
+        raise ValueError("top and left must have the same shape.")
+
+    # Create row and column offsets for the rectangular block.
+    # These offsets are shared across all blocks in the batch.
+    row_offsets = torch.arange(
+        h,
+        device=top.device,
+        dtype=torch.long
+    ).view(*([1] * top.ndim), h, 1)
+
+    col_offsets = torch.arange(
+        w,
+        device=top.device,
+        dtype=torch.long
+    ).view(*([1] * left.ndim), 1, w)
+
+    # Calculate the absolute row and column coordinates.
+    # Broadcasting supports arbitrary coordinate tensor shapes S.
+    rows = top[..., None, None] + row_offsets
+    cols = left[..., None, None] + col_offsets
+
+    # Convert 2D patch coordinates into flattened row-major indices.
+    # index = row * grid + column
+    indices = rows * grid + cols
+
+    # Flatten the final two dimensions into a single patch dimension.
+    # Output shape: S + (h * w,)
+    indices = indices.reshape(*top.shape, h * w)
+
+    return indices
+
