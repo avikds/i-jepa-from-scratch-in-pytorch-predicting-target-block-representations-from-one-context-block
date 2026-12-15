@@ -1394,3 +1394,303 @@ def ema_update(target, online, momentum):
                 alpha=1.0 - momentum
             )
 
+# Step 11 - train_ijepa
+def lr_at(step, total_steps, warmup_steps, base_lr, start_lr, final_lr):
+    """
+    Calculate the learning rate using linear warmup followed
+    by cosine decay.
+
+    Args:
+        step (int): Current training step, counted from zero.
+        total_steps (int): Total number of training steps.
+        warmup_steps (int): Number of warmup steps.
+        base_lr (float): Peak learning rate.
+        start_lr (float): Initial learning rate during warmup.
+        final_lr (float): Final learning rate after cosine decay.
+
+    Returns:
+        float: Learning rate for the current training step.
+
+    During warmup:
+        lr = start_lr + (base_lr - start_lr) * step / warmup_steps
+
+    After warmup:
+        p = (step - warmup_steps) / max(1, total_steps - warmup_steps)
+
+        lr = final_lr + (base_lr - final_lr)
+             * 0.5 * (1 + cos(pi * p))
+    """
+
+    if total_steps <= 0:
+        raise ValueError("total_steps must be positive.")
+
+    if warmup_steps < 0:
+        raise ValueError("warmup_steps cannot be negative.")
+
+    # Linear learning-rate warmup.
+    if step < warmup_steps:
+        lr = start_lr + (
+            (base_lr - start_lr) * step / warmup_steps
+        )
+
+    else:
+        # Calculate progress through the cosine decay phase.
+        p = (step - warmup_steps) / max(
+            1,
+            total_steps - warmup_steps
+        )
+
+        # Cosine decay from base_lr to final_lr.
+        lr = final_lr + (
+            (base_lr - final_lr)
+            * 0.5
+            * (1.0 + math.cos(math.pi * p))
+        )
+
+    return float(lr)
+
+
+def train_ijepa(
+    encoder,
+    predictor,
+    images,
+    steps,
+    batch_size=16,
+    mask_fn=None,
+    target_fn=None,
+    base_lr=3e-3,
+    warmup_steps=None,
+    weight_decay=0.05,
+    momentum=0.996,
+    generator=None
+):
+    """
+    Train the I-JEPA context encoder and predictor.
+
+    The target encoder is initialized as a frozen copy of the
+    context encoder and updated using an exponential moving average.
+
+    Training procedure for each step:
+
+        1. Calculate and set the learning rate.
+        2. Sample a batch of images.
+        3. Generate context and target masks.
+        4. Obtain target representations.
+        5. Encode the visible context patches.
+        6. Predict representations for the target blocks.
+        7. Calculate the I-JEPA loss.
+        8. Backpropagate and update the online networks.
+        9. Update the target encoder using EMA.
+
+    Args:
+        encoder (nn.Module): Online context encoder.
+        predictor (nn.Module): Narrow I-JEPA predictor.
+        images (torch.Tensor): Training images of shape (N, C, H, W).
+        steps (int): Number of training iterations.
+        batch_size (int): Number of images per training batch.
+        mask_fn (callable, optional): Function that generates context
+                                      and target masks. Defaults to
+                                      multiblock_masks.
+        target_fn (callable, optional): Optional function that generates
+                                        alternative prediction targets.
+                                        Defaults to target_blocks.
+        base_lr (float): Peak learning rate for AdamW.
+        warmup_steps (int, optional): Number of learning-rate warmup steps.
+                                      Defaults to steps // 10.
+        weight_decay (float): AdamW weight decay coefficient.
+        momentum (float): Initial EMA momentum.
+        generator (torch.Generator, optional): Random number generator
+                                               for reproducible sampling.
+
+    Returns:
+        tuple:
+            target_encoder (nn.Module): Trained EMA target encoder.
+            losses (list): Python float loss values, one per step.
+    """
+
+    # ---------------------------------------------------------
+    # 1. Configure default functions and training parameters.
+    # ---------------------------------------------------------
+
+    # Use the multi-block masking strategy by default.
+    if mask_fn is None:
+        mask_fn = multiblock_masks
+
+    # Default to 10% of the total training steps for warmup.
+    if warmup_steps is None:
+        warmup_steps = steps // 10
+
+    # Get the number of available training images.
+    n = images.shape[0]
+
+    if n <= 0:
+        raise ValueError("images must contain at least one image.")
+
+    if batch_size <= 0:
+        raise ValueError("batch_size must be positive.")
+
+    if steps < 0:
+        raise ValueError("steps cannot be negative.")
+
+    # ---------------------------------------------------------
+    # 2. Initialize the target encoder.
+    # ---------------------------------------------------------
+
+    # Create an independent copy of the online encoder.
+    # All target encoder parameters have requires_grad=False.
+    target_encoder = init_target_encoder(encoder)
+
+    # The target encoder is used only to generate target features.
+    target_encoder.eval()
+
+    # ---------------------------------------------------------
+    # 3. Configure the optimizer.
+    # ---------------------------------------------------------
+
+    # Train the context encoder and predictor.
+    encoder.train()
+    predictor.train()
+
+    # AdamW optimizes both online networks.
+    optimizer = torch.optim.AdamW(
+        list(encoder.parameters()) + list(predictor.parameters()),
+        lr=base_lr,
+        weight_decay=weight_decay
+    )
+
+    # Store one Python float loss per training step.
+    losses = []
+
+    # ---------------------------------------------------------
+    # 4. Main training loop.
+    # ---------------------------------------------------------
+
+    for step in range(steps):
+
+        # -----------------------------------------------------
+        # A. Update the learning rate.
+        # -----------------------------------------------------
+
+        current_lr = lr_at(
+            step,
+            steps,
+            warmup_steps,
+            base_lr,
+            base_lr / 10.0,
+            base_lr / 1000.0
+        )
+
+        # Apply the learning rate to every optimizer group.
+        for param_group in optimizer.param_groups:
+            param_group["lr"] = current_lr
+
+        # -----------------------------------------------------
+        # B. Sample a random batch of training images.
+        # -----------------------------------------------------
+
+        batch_indices = torch.randint(
+            0,
+            n,
+            (batch_size,),
+            generator=generator
+        )
+
+        x = images[batch_indices]
+
+        # -----------------------------------------------------
+        # C. Generate context and target masks.
+        # -----------------------------------------------------
+
+        context, target_idx = mask_fn(
+            batch_size,
+            encoder.grid,
+            generator
+        )
+
+        # -----------------------------------------------------
+        # D. Generate target representations.
+        # -----------------------------------------------------
+
+        if target_fn is None:
+
+            # Standard I-JEPA:
+            # Extract representations from the frozen EMA encoder.
+            target_values = target_blocks(
+                target_encoder,
+                x,
+                target_idx
+            )
+
+        else:
+
+            # Alternative prediction targets, such as raw pixels.
+            target_values = target_fn(
+                x,
+                target_idx
+            )
+
+        # -----------------------------------------------------
+        # E. Encode only the visible context patches.
+        # -----------------------------------------------------
+
+        context_tokens = encoder(
+            x,
+            keep=context
+        )
+
+        # -----------------------------------------------------
+        # F. Predict representations of all target blocks.
+        # -----------------------------------------------------
+
+        prediction = predictor(
+            context_tokens,
+            context,
+            target_idx
+        )
+
+        # -----------------------------------------------------
+        # G. Calculate the I-JEPA loss.
+        # -----------------------------------------------------
+
+        loss = ijepa_loss(
+            prediction,
+            target_values
+        )
+
+        # -----------------------------------------------------
+        # H. Backpropagation and online network updates.
+        # -----------------------------------------------------
+
+        # Clear gradients from the previous training step.
+        optimizer.zero_grad()
+
+        # Backpropagate the loss through the online networks.
+        loss.backward()
+
+        # Update the context encoder and predictor.
+        optimizer.step()
+
+        # -----------------------------------------------------
+        # I. Update the target encoder using EMA.
+        # -----------------------------------------------------
+
+        current_momentum = momentum_at(
+            step,
+            steps,
+            momentum
+        )
+
+        ema_update(
+            target_encoder,
+            encoder,
+            current_momentum
+        )
+
+        # -----------------------------------------------------
+        # J. Record the training loss.
+        # -----------------------------------------------------
+
+        losses.append(float(loss.detach()))
+
+    return target_encoder, losses
+
