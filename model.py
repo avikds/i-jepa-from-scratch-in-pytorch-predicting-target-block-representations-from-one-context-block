@@ -376,3 +376,157 @@ class Block(nn.Module):
 
         return out
 
+# Step 4 - Encoder
+def take_patches(tokens, idx):
+    """
+    Select patches independently for each image in a batch.
+
+    Args:
+        tokens (torch.Tensor): Input tokens of shape (B, N, d).
+        idx (torch.Tensor): Long tensor of patch indices with shape
+                            (B, ...). Each image has its own indices.
+
+    Returns:
+        torch.Tensor: Selected tokens of shape (B, ..., d).
+
+    The output satisfies:
+        out[b, ...] = tokens[b, idx[b, ...]]
+    """
+
+    if tokens.ndim != 3:
+        raise ValueError("tokens must have shape (B, N, d).")
+
+    if idx.ndim < 1:
+        raise ValueError("idx must have a batch dimension.")
+
+    if idx.shape[0] != tokens.shape[0]:
+        raise ValueError("Batch dimensions of tokens and idx must match.")
+
+    if idx.dtype != torch.long:
+        raise TypeError("idx must be a torch.long tensor.")
+
+    # Extract the batch size and embedding dimension.
+    B, N, d = tokens.shape
+
+    # Flatten all index dimensions after the batch dimension.
+    # Shape: (B, number_of_selected_patches)
+    flat_idx = idx.reshape(B, -1)
+
+    # Expand the indices along the embedding dimension.
+    # Shape: (B, number_of_selected_patches, d)
+    gather_idx = flat_idx.unsqueeze(-1).expand(-1, -1, d)
+
+    # Select the requested patches independently for each image.
+    selected = torch.gather(tokens, dim=1, index=gather_idx)
+
+    # Restore the original index dimensions.
+    # Shape: (B, ..., d)
+    out = selected.reshape(*idx.shape, d)
+
+    return out
+
+
+class Encoder(nn.Module):
+    """
+    Vision Transformer encoder without a CLS token.
+
+    The encoder converts images into patch embeddings, adds 2D
+    positional embeddings, optionally selects a subset of patches,
+    and processes the resulting tokens through transformer blocks.
+
+    Input:
+        images: (B, C, H, W)
+
+        keep (optional): Long tensor of shape (B, K) containing
+                         the indices of visible patches.
+
+    Output:
+        Without keep: (B, N, dim)
+        With keep:    (B, K, dim)
+
+    Only the selected patches enter the transformer blocks when
+    keep is provided.
+    """
+
+    def __init__(
+        self,
+        dim=64,
+        depth=4,
+        n_heads=4,
+        patch=4,
+        grid=8,
+        in_chans=1,
+        mlp_ratio=2.0
+    ):
+        super().__init__()
+
+        # Store the embedding dimension and patch grid size.
+        self.dim = dim
+        self.grid = grid
+
+        # 1. Convert image patches into token embeddings.
+        self.patch_embed = PatchEmbed(
+            patch,
+            in_chans,
+            dim
+        )
+
+        # 2. Generate and register fixed 2D positional embeddings.
+        # Shape: (grid * grid, dim)
+        # Registered as a buffer because positional embeddings
+        # are not trainable parameters.
+        self.register_buffer(
+            "pos",
+            pos_embed_2d(grid, dim)
+        )
+
+        # 3. Create a sequence of transformer blocks.
+        self.blocks = nn.ModuleList(
+            [
+                Block(dim, n_heads, mlp_ratio)
+                for _ in range(depth)
+            ]
+        )
+
+        # 4. Final layer normalization.
+        self.norm = nn.LayerNorm(dim)
+
+    def forward(self, images, keep=None):
+        """
+        Encode images into contextualized patch representations.
+
+        Args:
+            images (torch.Tensor): Input tensor of shape (B, C, H, W).
+            keep (torch.Tensor, optional): Patch indices of shape
+                                           (B, K). If provided, only
+                                           these patches are processed.
+
+        Returns:
+            torch.Tensor: Encoded patch representations.
+
+                (B, N, dim) if keep is None.
+                (B, K, dim) otherwise.
+        """
+
+        # Step 1: Convert every image patch into a token embedding.
+        # Shape: (B, N, dim)
+        x = self.patch_embed(images)
+
+        # Step 2: Add positional information to every patch.
+        # Positional embeddings are added before patch selection.
+        x = x + self.pos
+
+        # Step 3: Optionally retain only the requested patches.
+        # The discarded patches will not participate in attention.
+        if keep is not None:
+            x = take_patches(x, keep)
+
+        # Step 4: Process tokens through transformer blocks.
+        for block in self.blocks:
+            x = block(x)
+
+        # Step 5: Apply final layer normalization.
+        x = self.norm(x)
+
+        return x
+

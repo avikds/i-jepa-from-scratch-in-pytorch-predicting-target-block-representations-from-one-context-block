@@ -21,6 +21,7 @@ python scaffold.py
 - [x] **1.** PatchEmbed
 - [x] **2.** pos_embed_2d
 - [x] **3.** Block
+- [x] **4.** Encoder
 
 ---
 
