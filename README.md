@@ -30,6 +30,7 @@ python scaffold.py
 - [x] **10.** ema_update
 - [x] **11.** train_ijepa
 - [x] **12.** linear_probe
+- [x] **13.** feature_spread
 
 ---
 

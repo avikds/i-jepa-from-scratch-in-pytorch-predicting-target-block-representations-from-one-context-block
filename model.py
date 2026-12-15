@@ -1882,3 +1882,91 @@ def linear_probe(
 
     return float(accuracy.item())
 
+# Step 13 - feature_spread
+def feature_spread(feats):
+    """
+    Measure the spread and effective rank of image representations.
+
+    Args:
+        feats (torch.Tensor): Feature tensor of shape (n, d),
+                              containing one representation per image.
+
+    Returns:
+        tuple:
+            std (float): Mean standard deviation across features.
+            rank (float): Effective rank of the centered feature matrix.
+
+    The features are first centered by subtracting their mean
+    across images.
+
+    The standard deviation is calculated using the default
+    unbiased estimator (torch.std(dim=0)).
+
+    The effective rank is calculated using the singular values:
+
+        p_k = sigma_k^2 / sum(sigma_i^2)
+
+        rank = 1 / sum(p_k^2)
+
+    If the total squared singular value energy is below 1e-12,
+    the function returns (0.0, 0.0).
+    """
+
+    if feats.ndim != 2:
+        raise ValueError("feats must have shape (n, d).")
+
+    if feats.shape[0] == 0 or feats.shape[1] == 0:
+        raise ValueError("feats must contain at least one image and one feature.")
+
+    # ---------------------------------------------------------
+    # 1. Center the feature representations.
+    # ---------------------------------------------------------
+
+    # Calculate the mean feature vector across all images.
+    mean = feats.mean(dim=0, keepdim=True)
+
+    # Subtract the mean from every feature vector.
+    # Shape: (n, d)
+    centered = feats - mean
+
+    # ---------------------------------------------------------
+    # 2. Calculate the mean feature standard deviation.
+    # ---------------------------------------------------------
+
+    # Calculate the unbiased standard deviation across images
+    # independently for every feature dimension.
+    # Then average across all feature dimensions.
+    std = feats.std(dim=0).mean()
+
+    # ---------------------------------------------------------
+    # 3. Calculate the singular values of the centered matrix.
+    # ---------------------------------------------------------
+
+    singular_values = torch.linalg.svdvals(centered)
+
+    # Square the singular values to obtain their energy.
+    squared_singular_values = singular_values.square()
+
+    # Calculate the total representation energy.
+    total_energy = squared_singular_values.sum()
+
+    # ---------------------------------------------------------
+    # 4. Check for complete representation collapse.
+    # ---------------------------------------------------------
+
+    if total_energy.item() < 1e-12:
+        return 0.0, 0.0
+
+    # ---------------------------------------------------------
+    # 5. Calculate the effective rank.
+    # ---------------------------------------------------------
+
+    # Normalize the squared singular values into probabilities.
+    probabilities = squared_singular_values / total_energy
+
+    # Effective rank = 1 / sum(p_k ** 2).
+    effective_rank = 1.0 / probabilities.square().sum()
+
+    # Return ordinary Python floats.
+    return float(std.item()), float(effective_rank.item())
+
