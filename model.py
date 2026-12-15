@@ -655,3 +655,308 @@ def block_indices(top, left, h, w, grid):
 
     return indices
 
+# Step 6 - multiblock_masks
+def multiblock_masks(
+    batch_size,
+    grid=8,
+    generator=None,
+    n_targets=4,
+    target_scale=(0.15, 0.2),
+    target_aspect=(0.75, 1.5),
+    context_scale=(0.85, 1.0)
+):
+    """
+    Generate multi-block context and target masks for a batch of images.
+
+    Args:
+        batch_size (int): Number of images in the batch.
+        grid (int): Number of patches along each grid dimension.
+        generator (torch.Generator, optional): Random number generator
+                                               used for all random draws.
+        n_targets (int): Number of target blocks per image.
+        target_scale (tuple): Minimum and maximum target block area
+                              fractions.
+        target_aspect (tuple): Minimum and maximum target aspect ratios,
+                               defined as height / width.
+        context_scale (tuple): Minimum and maximum context block area
+                               fractions.
+
+    Returns:
+        tuple:
+            context (torch.Tensor):
+                Long tensor of shape (B, K), containing visible context
+                patch indices in increasing order.
+
+            targets (torch.Tensor):
+                Long tensor of shape (B, n_targets, T), containing
+                target patch indices in row-major order.
+
+    Sampling rules:
+        1. One target block shape and one context block shape are
+           sampled for the entire batch.
+        2. Block positions are independently sampled for each image.
+        3. All target patches are removed from their corresponding
+           context block.
+        4. If any image has an empty context set, all block positions
+           are sampled again for the entire batch.
+        5. Every image retains the same number of context patches,
+           selected uniformly at random without replacement.
+    """
+
+    # Validate basic dimensions.
+    if not isinstance(batch_size, int) or isinstance(batch_size, bool) or batch_size <= 0:
+        raise ValueError("batch_size must be a positive integer.")
+
+    if not isinstance(grid, int) or isinstance(grid, bool) or grid <= 0:
+        raise ValueError("grid must be a positive integer.")
+
+    if not isinstance(n_targets, int) or isinstance(n_targets, bool) or n_targets <= 0:
+        raise ValueError("n_targets must be a positive integer.")
+
+    # Validate sampling intervals.
+    def validate_range(bounds, name):
+        if len(bounds) != 2:
+            raise ValueError(f"{name} must contain exactly two values.")
+
+        low, high = bounds
+
+        if low <= 0 or high < low:
+            raise ValueError(
+                f"{name} must contain positive values with low <= high."
+            )
+
+    validate_range(target_scale, "target_scale")
+    validate_range(target_aspect, "target_aspect")
+    validate_range(context_scale, "context_scale")
+
+    # Use the generator's device for every random draw.
+    # This also supports generators created for non-CPU devices.
+    random_device = (
+        generator.device
+        if generator is not None
+        else torch.device("cpu")
+    )
+
+    def sample_uniform(bounds):
+        """
+        Sample a floating-point value uniformly from an interval.
+        """
+
+        low, high = bounds
+
+        random_value = torch.rand(
+            (),
+            generator=generator,
+            device=random_device
+        ).item()
+
+        return low + (high - low) * random_value
+
+    def sample_integer(high):
+        """
+        Sample an integer uniformly from [0, high).
+        """
+
+        return torch.randint(
+            0,
+            high,
+            (),
+            generator=generator,
+            device=random_device
+        ).item()
+
+    def sample_position(block_h, block_w):
+        """
+        Sample a valid top-left position for a rectangular block.
+
+        The block must fit entirely inside the patch grid.
+        """
+
+        top = sample_integer(grid - block_h + 1)
+        left = sample_integer(grid - block_w + 1)
+
+        return top, left
+
+    # ---------------------------------------------------------
+    # 1. Sample one target shape for the entire batch.
+    # ---------------------------------------------------------
+
+    sampled_target_scale = sample_uniform(target_scale)
+    sampled_target_aspect = sample_uniform(target_aspect)
+
+    target_h, target_w = block_shape(
+        sampled_target_scale,
+        sampled_target_aspect,
+        grid
+    )
+
+    # Number of patches in each target block.
+    T = target_h * target_w
+
+    # ---------------------------------------------------------
+    # 2. Sample one context shape for the entire batch.
+    #    The context aspect ratio is fixed at 1.0.
+    # ---------------------------------------------------------
+
+    sampled_context_scale = sample_uniform(context_scale)
+
+    context_h, context_w = block_shape(
+        sampled_context_scale,
+        1.0,
+        grid
+    )
+
+    # Store the context patch candidates for each image.
+    context_candidates = None
+
+    # Store target block indices for each image.
+    target_indices = None
+
+    # ---------------------------------------------------------
+    # 3. Sample block positions for the entire batch.
+    #
+    #    If even one image has an empty context set, redraw
+    #    the positions of every target and context block.
+    # ---------------------------------------------------------
+
+    while True:
+
+        batch_context_candidates = []
+        batch_target_indices = []
+
+        for b in range(batch_size):
+
+            # Track all patches covered by target blocks.
+            # A True value indicates that the patch belongs
+            # to at least one target block.
+            target_occupied = torch.zeros(
+                grid * grid,
+                dtype=torch.bool
+            )
+
+            image_targets = []
+
+            # -------------------------------------------------
+            # Sample the target blocks independently.
+            # Target blocks are allowed to overlap each other.
+            # -------------------------------------------------
+
+            for _ in range(n_targets):
+
+                top, left = sample_position(
+                    target_h,
+                    target_w
+                )
+
+                indices = block_indices(
+                    top,
+                    left,
+                    target_h,
+                    target_w,
+                    grid
+                )
+
+                # Store this target block's patch indices.
+                image_targets.append(indices)
+
+                # Mark every patch in this target block.
+                target_occupied[indices] = True
+
+            # -------------------------------------------------
+            # Sample one context block independently.
+            # -------------------------------------------------
+
+            context_top, context_left = sample_position(
+                context_h,
+                context_w
+            )
+
+            context_block = block_indices(
+                context_top,
+                context_left,
+                context_h,
+                context_w,
+                grid
+            )
+
+            # -------------------------------------------------
+            # 4. Remove all target patches from the context.
+            # -------------------------------------------------
+
+            # Keep only context patches that are not covered
+            # by any of the image's target blocks.
+            visible_context = context_block[
+                ~target_occupied[context_block]
+            ]
+
+            batch_context_candidates.append(visible_context)
+
+            # Stack all target blocks for this image.
+            # Shape: (n_targets, T)
+            batch_target_indices.append(
+                torch.stack(image_targets, dim=0)
+            )
+
+        # -----------------------------------------------------
+        # 5. Check whether every image has a non-empty context.
+        # -----------------------------------------------------
+
+        smallest_context = min(
+            indices.numel()
+            for indices in batch_context_candidates
+        )
+
+        # If K = 0, redraw all positions for the entire batch.
+        if smallest_context == 0:
+            continue
+
+        # The positions are valid for every image.
+        context_candidates = batch_context_candidates
+        target_indices = batch_target_indices
+
+        # All images will retain exactly K context patches.
+        K = smallest_context
+
+        break
+
+    # ---------------------------------------------------------
+    # 6. Equalize context sizes.
+    #
+    #    Select K patches from each image's visible context
+    #    candidates uniformly at random without replacement.
+    # ---------------------------------------------------------
+
+    batch_context = []
+
+    for indices in context_candidates:
+
+        # Generate a random permutation of the available
+        # context patch positions.
+        permutation = torch.randperm(
+            indices.numel(),
+            generator=generator,
+            device=random_device
+        )
+
+        # Select exactly K distinct context patches.
+        selected = indices[
+            permutation[:K].cpu()
+        ]
+
+        # Return context indices in increasing order.
+        selected = torch.sort(selected).values
+
+        batch_context.append(selected)
+
+    # ---------------------------------------------------------
+    # 7. Stack the results into batch tensors.
+    # ---------------------------------------------------------
+
+    # Shape: (batch_size, K)
+    context = torch.stack(batch_context, dim=0)
+
+    # Shape: (batch_size, n_targets, T)
+    targets = torch.stack(target_indices, dim=0)
+
+    return context, targets
+
