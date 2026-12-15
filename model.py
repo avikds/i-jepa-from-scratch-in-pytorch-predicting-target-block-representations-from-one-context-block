@@ -960,3 +960,201 @@ def multiblock_masks(
 
     return context, targets
 
+# Step 7 - Predictor
+class Predictor(nn.Module):
+    """
+    Narrow Transformer predictor for I-JEPA.
+
+    The predictor receives context representations and predicts
+    target representations for multiple target blocks.
+
+    Each target block is processed as a separate sequence consisting
+    of the context tokens followed by the target mask tokens.
+
+    Input:
+        context_tokens: (B, K, enc_dim)
+        context_idx:    (B, K)
+        target_idx:     (B, M, T)
+
+    Output:
+        Predictions:   (B, M, T, out_dim)
+
+    Each target mask token is constructed as:
+
+        mask_token + positional_embedding(target_patch)
+
+    The same learnable mask token is shared across all target patches.
+    """
+
+    def __init__(
+        self,
+        enc_dim=64,
+        dim=32,
+        depth=2,
+        n_heads=4,
+        grid=8,
+        out_dim=None,
+        mlp_ratio=2.0
+    ):
+        super().__init__()
+
+        # 1. Project context encoder representations
+        # from enc_dim to the narrower predictor dimension.
+        self.proj_in = nn.Linear(enc_dim, dim)
+
+        # 2. Create one learnable mask token shared by
+        # every target patch and target block.
+        self.mask_token = nn.Parameter(torch.zeros(dim))
+
+        # 3. Generate and register fixed 2D positional embeddings.
+        # Shape: (grid * grid, dim)
+        self.register_buffer(
+            "pos",
+            pos_embed_2d(grid, dim)
+        )
+
+        # 4. Create the predictor Transformer blocks.
+        self.blocks = nn.ModuleList(
+            [
+                Block(dim, n_heads, mlp_ratio)
+                for _ in range(depth)
+            ]
+        )
+
+        # 5. Apply final layer normalization.
+        self.norm = nn.LayerNorm(dim)
+
+        # 6. Project predictions back to the target encoder width,
+        # or to out_dim when an alternative output dimension is given.
+        self.proj_out = nn.Linear(
+            dim,
+            enc_dim if out_dim is None else out_dim
+        )
+
+    def forward(self, context_tokens, context_idx, target_idx):
+        """
+        Predict representations for every target patch.
+
+        Args:
+            context_tokens (torch.Tensor):
+                Context encoder output of shape (B, K, enc_dim).
+
+            context_idx (torch.Tensor):
+                Patch indices of context tokens, shape (B, K).
+
+            target_idx (torch.Tensor):
+                Patch indices of target blocks, shape (B, M, T).
+
+        Returns:
+            torch.Tensor:
+                Predicted target representations of shape
+                (B, M, T, out_dim).
+
+        Each target block is processed independently using a
+        sequence containing the context tokens and that block's
+        target mask tokens.
+        """
+
+        # Extract batch size, number of context tokens,
+        # number of target blocks, and target block size.
+        B, K, _ = context_tokens.shape
+        _, M, T = target_idx.shape
+
+        # -----------------------------------------------------
+        # 1. Project context representations into predictor width.
+        # -----------------------------------------------------
+
+        # Project encoder representations from enc_dim to dim.
+        # Shape: (B, K, dim)
+        x = self.proj_in(context_tokens)
+
+        # Add positional embeddings corresponding to the
+        # original locations of the context patches.
+        # Shape: (B, K, dim)
+        x = x + self.pos[context_idx]
+
+        # -----------------------------------------------------
+        # 2. Construct target mask tokens.
+        # -----------------------------------------------------
+
+        # Add the positional embedding of each target patch
+        # to the shared learnable mask token.
+        #
+        # self.mask_token: (dim,)
+        # self.pos[target_idx]: (B, M, T, dim)
+        #
+        # Result: (B, M, T, dim)
+        mask_tokens = (
+            self.mask_token
+            + self.pos[target_idx]
+        )
+
+        # -----------------------------------------------------
+        # 3. Create one sequence for every target block.
+        # -----------------------------------------------------
+
+        # Repeat the context sequence once for each target block.
+        #
+        # The resulting batch ordering is:
+        # image 0, block 0
+        # image 0, block 1
+        # ...
+        # image 1, block 0
+        # image 1, block 1
+        # ...
+        #
+        # Shape: (B * M, K, dim)
+        context_sequences = x.repeat_interleave(M, dim=0)
+
+        # Flatten the batch and target-block dimensions.
+        # Shape: (B * M, T, dim)
+        mask_sequences = mask_tokens.reshape(
+            B * M,
+            T,
+            self.pos.shape[-1]
+        )
+
+        # Concatenate context tokens and target mask tokens.
+        # Each sequence contains K + T tokens.
+        # Shape: (B * M, K + T, dim)
+        sequences = torch.cat(
+            [context_sequences, mask_sequences],
+            dim=1
+        )
+
+        # -----------------------------------------------------
+        # 4. Process the sequences through predictor blocks.
+        # -----------------------------------------------------
+
+        for block in self.blocks:
+            sequences = block(sequences)
+
+        # Apply final layer normalization.
+        sequences = self.norm(sequences)
+
+        # -----------------------------------------------------
+        # 5. Extract the target mask token representations.
+        # -----------------------------------------------------
+
+        # The first K positions belong to context tokens.
+        # The remaining T positions belong to target mask tokens.
+        #
+        # Shape: (B * M, T, dim)
+        predictions = sequences[:, K:, :]
+
+        # Project predictions back to the target representation
+        # dimension.
+        # Shape: (B * M, T, out_dim)
+        predictions = self.proj_out(predictions)
+
+        # Restore batch and target-block dimensions.
+        # Shape: (B, M, T, out_dim)
+        predictions = predictions.reshape(
+            B,
+            M,
+            T,
+            -1
+        )
+
+        return predictions
+

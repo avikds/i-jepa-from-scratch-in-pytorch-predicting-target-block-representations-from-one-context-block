@@ -24,6 +24,7 @@ python scaffold.py
 - [x] **4.** Encoder
 - [x] **5.** block_indices
 - [x] **6.** multiblock_masks
+- [x] **7.** Predictor
 
 ---
 
