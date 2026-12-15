@@ -29,6 +29,7 @@ python scaffold.py
 - [x] **9.** ijepa_loss
 - [x] **10.** ema_update
 - [x] **11.** train_ijepa
+- [x] **12.** linear_probe
 
 ---
 

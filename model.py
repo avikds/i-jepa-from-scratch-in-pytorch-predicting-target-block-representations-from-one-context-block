@@ -1694,3 +1694,191 @@ def train_ijepa(
 
     return target_encoder, losses
 
+# Step 12 - linear_probe
+def pooled_features(encoder, images, batch_size=500):
+    """
+    Extract frozen image representations using average pooling
+    over all patch tokens.
+
+    The encoder processes images in batches without tracking gradients.
+    Its output patch representations are averaged to produce one
+    feature vector per image.
+
+    Args:
+        encoder (nn.Module): Trained target encoder.
+        images (torch.Tensor): Input images of shape (n, C, H, W).
+        batch_size (int): Number of images processed per batch.
+
+    Returns:
+        torch.Tensor: Pooled image representations of shape (n, dim).
+
+    The encoder is placed in evaluation mode and all computations
+    are performed without gradient tracking.
+    """
+
+    if batch_size <= 0:
+        raise ValueError("batch_size must be positive.")
+
+    # Put the encoder in evaluation mode.
+    encoder.eval()
+
+    # Store the pooled representations from each batch.
+    features = []
+
+    # Disable gradient tracking during feature extraction.
+    with torch.no_grad():
+
+        # Process the images in batches.
+        for i in range(0, images.shape[0], batch_size):
+
+            batch = images[i:i + batch_size]
+
+            # Encode all patches of the input images.
+            # Shape: (batch_size, N, dim)
+            tokens = encoder(batch)
+
+            # Average-pool across the patch dimension.
+            # Shape: (batch_size, dim)
+            pooled = tokens.mean(dim=1)
+
+            # Store the pooled representations.
+            features.append(pooled)
+
+    # Concatenate all batches in their original order.
+    # Shape: (n, dim)
+    return torch.cat(features, dim=0)
+
+
+def linear_probe(
+    train_x,
+    train_y,
+    test_x,
+    test_y,
+    n_classes,
+    steps=300,
+    lr=0.05
+):
+    """
+    Evaluate frozen image representations using a linear classifier.
+
+    The training features are standardized using their mean and
+    standard deviation. The same statistics are applied to the
+    test features.
+
+    A zero-initialized linear classifier is trained using full-batch
+    Adam optimization and cross-entropy loss.
+
+    Args:
+        train_x (torch.Tensor): Training features of shape (N, dim).
+        train_y (torch.Tensor): Training labels of shape (N,).
+        test_x (torch.Tensor): Test features of shape (N_test, dim).
+        test_y (torch.Tensor): Test labels of shape (N_test,).
+        n_classes (int): Number of classification classes.
+        steps (int): Number of full-batch optimization steps.
+        lr (float): Learning rate for Adam.
+
+    Returns:
+        float: Classification accuracy on the test set.
+
+    The encoder features remain frozen. Only the linear classifier
+    is trained.
+    """
+
+    # Ensure that the feature dimensions are compatible.
+    if train_x.ndim != 2 or test_x.ndim != 2:
+        raise ValueError("train_x and test_x must be 2D tensors.")
+
+    if train_x.shape[1] != test_x.shape[1]:
+        raise ValueError("Training and test feature dimensions must match.")
+
+    if train_x.shape[0] != train_y.shape[0]:
+        raise ValueError("Training features and labels must have matching lengths.")
+
+    if test_x.shape[0] != test_y.shape[0]:
+        raise ValueError("Test features and labels must have matching lengths.")
+
+    if train_x.shape[0] == 0 or test_x.shape[0] == 0:
+        raise ValueError("Training and test sets must not be empty.")
+
+    # ---------------------------------------------------------
+    # 1. Standardize the features using training statistics.
+    # ---------------------------------------------------------
+
+    # Calculate the mean and standard deviation of training features.
+    mean = train_x.mean(dim=0)
+    std = train_x.std(dim=0) + 1e-6
+
+    # Apply the same normalization to training and test features.
+    train_x = (train_x - mean) / std
+    test_x = (test_x - mean) / std
+
+    # Ensure labels are integer class indices.
+    train_y = train_y.long()
+    test_y = test_y.long()
+
+    # ---------------------------------------------------------
+    # 2. Initialize the linear classification head.
+    # ---------------------------------------------------------
+
+    dim = train_x.shape[1]
+
+    head = nn.Linear(
+        dim,
+        n_classes
+    ).to(device=train_x.device, dtype=train_x.dtype)
+
+    # Initialize both weights and bias to zero.
+    nn.init.zeros_(head.weight)
+    nn.init.zeros_(head.bias)
+
+    # ---------------------------------------------------------
+    # 3. Configure the Adam optimizer.
+    # ---------------------------------------------------------
+
+    optimizer = torch.optim.Adam(
+        head.parameters(),
+        lr=lr
+    )
+
+    # ---------------------------------------------------------
+    # 4. Train the linear classifier.
+    # ---------------------------------------------------------
+
+    head.train()
+
+    for _ in range(steps):
+
+        # Calculate predictions using the standardized features.
+        logits = head(train_x)
+
+        # Calculate cross-entropy classification loss.
+        loss = F.cross_entropy(logits, train_y)
+
+        # Clear previous gradients.
+        optimizer.zero_grad()
+
+        # Backpropagate through the linear classifier.
+        loss.backward()
+
+        # Update the classifier parameters.
+        optimizer.step()
+
+    # ---------------------------------------------------------
+    # 5. Evaluate classification accuracy on the test set.
+    # ---------------------------------------------------------
+
+    head.eval()
+
+    with torch.no_grad():
+
+        # Generate predictions for the test features.
+        test_logits = head(test_x)
+
+        # Select the class with the highest logit.
+        predictions = test_logits.argmax(dim=1)
+
+        # Calculate the fraction of correctly classified samples.
+        accuracy = (predictions == test_y).float().mean()
+
+    return float(accuracy.item())
+
